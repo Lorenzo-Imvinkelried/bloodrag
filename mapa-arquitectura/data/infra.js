@@ -57,7 +57,7 @@ window.MapaArq.INFRA_VIEW = {
           label: '2° Base embebida y UI listas al instante',
           hint: 'init_schema() crea bloodrag.db en el mismo proceso',
           members: [
-            { blockId: 'sqlite-db',    label: '💾 bloodrag.db' },
+            { blockId: 'sqlite-db',    label: 'bloodrag.db' },
             { blockId: 'interfaz-web', label: 'UI :8080' }
           ]
         },
@@ -80,7 +80,7 @@ window.MapaArq.INFRA_VIEW = {
       zones: [
         {
           tone: 'public',
-          title: '🌐 Interfaz web local',
+          title: 'Interfaz web local',
           items: [
             { blockId: 'interfaz-web', text: 'http://127.0.0.1:8080 → Interfaz BloodRAG' },
             { blockId: 'arranque-cli', text: 'Con --lan escucha en 0.0.0.0:8080 (red de oficina)' }
@@ -88,12 +88,12 @@ window.MapaArq.INFRA_VIEW = {
         },
         {
           tone: 'internal',
-          title: '🤖 API de inferencia local',
+          title: 'API de inferencia local',
           desc: 'llama-server escucha solo en 127.0.0.1:8081 (/v1/chat/completions, /v1/models, /health); compatible con Ollama (:11434).'
         },
         {
           tone: 'private',
-          title: '🔒 100% offline y privado',
+          title: '100% offline y privado',
           list: [
             'Ningún PDF ni consulta sale de tu PC',
             'bloodrag.db y llm/ están excluidos en .gitignore',
