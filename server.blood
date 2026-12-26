@@ -1,0 +1,337 @@
+namespace bloodrag
+
+@derive(std.Json, Eq, Show)
+pub struct DocsListRes {
+    pub docs: Vec<DocInfo>
+    pub total_chunks: i64
+    pub active_dir: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PickDirRes {
+    pub picked: bool
+    pub dir: str
+    pub error: str
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct ClearRes {
+    pub cleared: bool
+}
+
+@derive(std.Json)
+pub struct IndexDirReq {
+    pub dir: str
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct DeleteRes {
+    pub deleted: bool
+}
+
+@derive(std.Json)
+pub struct AskReq {
+    pub question: str
+    pub top_k: u64 = 5
+    pub use_ollama: bool = false
+    pub ollama_url: str = "http://127.0.0.1:8081"
+    pub model: str = "qwen2.5-1.5b"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AskRes {
+    pub question: str
+    pub answer: str
+    pub ollama_used: bool
+    pub ollama_error: str
+    pub used_overview: bool
+    pub search_us: u64
+    pub hits: Vec<SearchHit>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OllamaModelsRes {
+    pub ok: bool
+    pub models: Vec<str>
+    pub error: str
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn percent_decode(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        let b = raw[i]
+        if b == '+' {
+            out.push_byte(' ')
+            i += 1
+        } else if b == '%' && i + 2 < n {
+            if hex_val(raw[i + 1]) is .Some(hi) && hex_val(raw[i + 2]) is .Some(lo) {
+                out.push_byte((hi << 4) | lo)
+                i += 3
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn query_param(query: [u8], key: str) -> Option<str> {
+    let n = query.len()
+    let start: u64 = 0
+    while start <= n {
+        let end = start
+        while end < n && query[end] != '&' {
+            end += 1
+        }
+        let eq = start
+        while eq < end && query[eq] != '=' {
+            eq += 1
+        }
+        if eq < end {
+            let k = percent_decode(query[start..eq])
+            if k == key {
+                return .Some(percent_decode(query[(eq + 1)..end]))
+            }
+        }
+        if end >= n { break }
+        start = end + 1
+    }
+    .None
+}
+
+priv fn sanitize_upload_name(raw: str) -> str {
+    let trimmed = raw.trim()
+    let last_sep: u64 = 0
+    let found_sep = false
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = i + 1
+            found_sep = true
+        }
+    }
+    if found_sep && last_sep < trimmed.len() {
+        let tail: view str = trimmed[last_sep..]
+        tail.to_owned()
+    } else {
+        trimmed
+    }
+}
+
+priv fn handle_docs() -> http.Response needs { sql.Db } {
+    let docs = match try list_docs() {
+        .Ok(d) => d,
+        .Err(_) => return http.Response.error_json(500, "db_error", "No se pudieron listar los documentos"),
+    }
+    let total = total_chunks_count() ?? 0
+    let active_dir = get_setting("active_dir") ?? ""
+    http.Response.json(200, DocsListRes { docs, total_chunks: total, active_dir })
+}
+
+priv fn handle_pick_dir() -> http.Response needs { std.sys.Process } {
+    let ps = r#"Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.Form; $f.TopMost = $true; $f.StartPosition = 'CenterScreen'; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Selecciona la carpeta con tus archivos PDF / TXT / MD'; $d.ShowNewFolderButton = $false; if ($d.ShowDialog($f) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Write($d.SelectedPath) }; $f.Dispose()"#
+    let cmd = std.sys.command("powershell.exe")
+    cmd.args = ["-NoProfile", "-STA", "-Command", ps]
+    cmd.timeout_ns = 180_000_000_000
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o,
+        .Err(_) => return http.Response.json(200, PickDirRes {
+            picked: false,
+            dir: "",
+            error: "No se pudo abrir el selector de carpetas de Windows.",
+        }),
+    }
+    let chosen = out.stdout.trim()
+    if chosen.is_empty() {
+        return http.Response.json(200, PickDirRes { picked: false, dir: "", error: "" })
+    }
+    http.Response.json(200, PickDirRes { picked: true, dir: chosen, error: "" })
+}
+
+priv fn handle_clear_docs() -> http.Response needs { sql.Db } {
+    match try clear_all_docs() {
+        .Ok(_) => http.Response.json(200, ClearRes { cleared: true }),
+        .Err(_) => http.Response.error_json(500, "db_error", "No se pudo vaciar el indice"),
+    }
+}
+
+priv fn handle_upload(req: http.Request) -> http.Response
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock }
+{
+    let raw_name = query_param(req.query(), "name") ?? ""
+    let name = sanitize_upload_name(raw_name)
+    if name.is_empty() {
+        return http.Response.error_json(400, "missing_name", "Falta el parametro ?name=archivo.pdf")
+    }
+    let body = req.body_bytes()
+    if body.len() == 0 {
+        return http.Response.error_json(400, "empty_body", "El archivo esta vacio")
+    }
+    let path = "upload/$name"
+    match try ingest_bytes(name, path, body) {
+        .Ok(res) => http.Response.json(200, res),
+        .Err(_) => http.Response.error_json(500, "db_error", "Error guardando el documento en SQLite"),
+    }
+}
+
+priv fn handle_index_dir(req: http.Request) -> http.Response
+    needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite, std.sys.Clock }
+{
+    let parsed = match try req.json<IndexDirReq>() {
+        .Ok(v) => v,
+        .Err(_) => return http.Response.error_json(400, "bad_json", "Se esperaba JSON {\"dir\": \"...\"}"),
+    }
+    let dir = parsed.dir.trim()
+    if dir.is_empty() {
+        return http.Response.error_json(400, "empty_dir", "La ruta de carpeta esta vacia")
+    }
+    let summary = ingest_dir(dir) catch {
+        RagError { message } => return http.Response.error_json(400, "index_failed", message)
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => return http.Response.error_json(500, "db_error", "Error de base de datos al indexar carpeta")
+    }
+    match try set_setting("active_dir", dir) {
+        .Ok(_) => http.Response.json(200, summary),
+        .Err(_) => http.Response.error_json(500, "db_error", "No se pudo guardar la carpeta activa"),
+    }
+}
+
+priv fn handle_delete_doc(req: http.Request) -> http.Response needs { sql.Db } {
+    let raw_id = req.param(0) ?? ""
+    let doc_id = std.num.parse_i64(raw_id) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return http.Response.error_json(400, "bad_id", "ID invalido")
+    }
+    match try delete_doc(doc_id) {
+        .Ok(deleted) => http.Response.json(200, DeleteRes { deleted }),
+        .Err(_) => http.Response.error_json(500, "db_error", "No se pudo eliminar el documento"),
+    }
+}
+
+priv fn handle_ask(req: http.Request) -> http.Response needs { sql.Db, http.Client } {
+    let parsed = match try req.json<AskReq>() {
+        .Ok(v) => v,
+        .Err(_) => return http.Response.error_json(400, "bad_json", "Se esperaba JSON {\"question\": \"...\"}"),
+    }
+    let q = parsed.question.trim()
+    if q.is_empty() {
+        return http.Response.error_json(400, "empty_question", "Escribe una pregunta o palabras clave")
+    }
+
+    let t0 = std.perf.now_ns()
+    let hits = match try search_chunks(q, parsed.top_k) {
+        .Ok(h) => h,
+        .Err(_) => return http.Response.error_json(500, "search_error", "Error ejecutando busqueda FTS5"),
+    }
+    let used_overview = false
+    if hits.is_empty() {
+        let total = total_chunks_count() ?? 0
+        if total > 0 {
+            let overview = sample_overview_chunks(parsed.top_k) ?? []
+            if !overview.is_empty() {
+                hits = overview
+                used_overview = true
+            }
+        }
+    }
+    let search_us = (std.perf.now_ns() - t0) / 1_000
+
+    let answer = ""
+    let ollama_used = false
+    let ollama_error = ""
+
+    if parsed.use_ollama {
+        if hits.is_empty() {
+            ollama_error = "No hay documentos indexados todavia para enviar a Ollama."
+        } else {
+            match try ask_ollama(parsed.ollama_url, parsed.model, q, hits.view_of()) {
+                .Ok(text) => {
+                    answer = text
+                    ollama_used = true
+                }
+                .Err(e) => {
+                    ollama_error = e.message
+                }
+            }
+        }
+    }
+
+    http.Response.json(200, AskRes {
+        question: q,
+        answer,
+        ollama_used,
+        ollama_error,
+        used_overview,
+        search_us,
+        hits,
+    })
+}
+
+priv fn handle_ollama_models(req: http.Request) -> http.Response needs { http.Client } {
+    let url = query_param(req.query(), "url") ?? "http://127.0.0.1:8081"
+    match try list_ollama_models(url) {
+        .Ok(models) => http.Response.json(200, OllamaModelsRes { ok: true, models, error: "" }),
+        .Err(e) => http.Response.json(200, OllamaModelsRes { ok: false, models: [], error: e.message }),
+    }
+}
+
+priv fn handle_ollama_start(req: http.Request) -> http.Response
+    needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let url = query_param(req.query(), "url") ?? "http://127.0.0.1:8081"
+    http.Response.json(200, start_ollama_service(url))
+}
+
+priv fn handle_ollama_stop() -> http.Response needs { std.sys.Process } {
+    http.Response.json(200, stop_local_llm())
+}
+
+pub layer App.Rag: http.App needs { std.sys.Fs, std.sys.Process, sql.Db, sql.sqlite.Sqlite, std.sys.Clock, http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/api/docs", 1)?
+        b.add(.Post, "/api/upload", 2, http.RoutePolicy { max_body: .Some(32 * 1024 * 1024) })?
+        b.add(.Post, "/api/index-dir", 3)?
+        b.add(.Delete, "/api/docs/{id}", 4)?
+        b.add(.Post, "/api/ask", 5)?
+        b.add(.Get, "/api/ollama/models", 6)?
+        b.add(.Post, "/api/pick-dir", 7)?
+        b.add(.Delete, "/api/docs", 8)?
+        b.add(.Post, "/api/ollama/start", 9)?
+        b.add(.Post, "/api/ollama/stop", 10)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id {
+            0 => http.Response.text(200, INDEX_HTML.clone()).with_content_type("text/html; charset=utf-8"),
+            1 => handle_docs(),
+            2 => handle_upload(req),
+            3 => handle_index_dir(req),
+            4 => handle_delete_doc(req),
+            5 => handle_ask(req),
+            6 => handle_ollama_models(req),
+            7 => handle_pick_dir(),
+            8 => handle_clear_docs(),
+            9 => handle_ollama_start(req),
+            10 => handle_ollama_stop(),
+            _ => http.Response.error_json(404, "not_found", "Ruta no encontrada"),
+        }
+    }
+}
