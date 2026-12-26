@@ -1,0 +1,151 @@
+namespace bloodrag
+
+test "chunk_text handles UTF-8 Spanish accents and overlap" {
+    let text = "Cláusula primera: el contratista deberá entregar el informe técnico en quince días hábiles.\n\nCláusula segunda: la penalidad por mora será del 2% semanal sobre el monto pactado."
+    let chunks = chunk_text(text, 110, 25)
+    assert chunks.len() >= 2
+    assert chunks[0].contains("Cláusula")
+}
+
+test "extract_query_terms cleans punctuation and Spanish stopwords" {
+    let terms = extract_query_terms("¿Cuál es la penalidad del contrato 2025?")
+    assert terms.contains("penalidad")
+    assert terms.contains("contrato")
+    assert terms.contains("2025")
+    assert !terms.contains("la")
+    assert !terms.contains("del")
+}
+
+priv fn build_minimal_pdf(text: str) -> Vec<u8> {
+    let stream = "BT /F1 12 Tf 72 720 Td ($text) Tj ET"
+    let b = std.bytes.Bytes.with_capacity(512)
+    b.push_str("%PDF-1.4\n")
+    let off1 = b.len()
+    b.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    let off2 = b.len()
+    b.push_str("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+    let off3 = b.len()
+    b.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n")
+    let off4 = b.len()
+    b.push_str("4 0 obj\n<< /Length ")
+    b.push_u64(stream.len())
+    b.push_str(" >>\nstream\n")
+    b.push_str(stream)
+    b.push_str("\nendstream\nendobj\n")
+    let off5 = b.len()
+    b.push_str("5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+    let xref_off = b.len()
+    b.push_str("xref\n0 6\n0000000000 65535 f \n")
+    push_xref_entry(mut b, off1)
+    push_xref_entry(mut b, off2)
+    push_xref_entry(mut b, off3)
+    push_xref_entry(mut b, off4)
+    push_xref_entry(mut b, off5)
+    b.push_str("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n")
+    b.push_u64(xref_off)
+    b.push_str("\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn push_xref_entry(mut b: std.bytes.Bytes, off: u64) {
+    let s = std.text.show(off)
+    let pad = if s.len() < 10 { 10 - s.len() } else { 0 }
+    for _ in 0..pad { b.push_byte('0') }
+    b.push_str(s)
+    b.push_str(" 00000 n \n")
+}
+
+test "pdf extraction and FTS5 indexing end-to-end" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let pdf_bytes = build_minimal_pdf("Factura 9081 proveedor Helios total 4500 dolares")
+        let res = ingest_bytes("factura_helios.pdf", "/docs/factura_helios.pdf", pdf_bytes.view_of())?
+        assert res.status == "indexed"
+        assert res.pages == 1
+        assert res.chunks == 1
+
+        let hits = search_chunks("proveedor Helios", 5)?
+        assert hits.len() == 1
+        assert hits[0].doc_name == "factura_helios.pdf"
+        assert hits[0].page_num == 1
+        assert hits[0].content.contains("4500")
+    }
+}
+
+test "sqlite fts5 ingest, dedup, search and delete in memory" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+
+        let content_a = "Contrato de servicios 2025.\nClausula 4: la penalidad por demora es del 5 por ciento mensual."
+        let r1 = ingest_bytes("contrato_2025.txt", "/docs/contrato_2025.txt", content_a)?
+        assert r1.status == "indexed"
+        assert r1.chunks == 1
+
+        // Same content should be skipped by BLAKE3 hash
+        let r2 = ingest_bytes("contrato_2025.txt", "/docs/contrato_2025.txt", content_a)?
+        assert r2.status == "skipped"
+
+        let content_b = "Manual de inventario.\nLos proveedores deben emitir factura electronica dentro de 48 horas."
+        let r3 = ingest_bytes("manual.md", "/docs/manual.md", content_b)?
+        assert r3.status == "indexed"
+
+        let docs = list_docs()?
+        assert docs.len() == 2
+
+        let hits = search_chunks("¿Cuál es la penalidad por demora?", 5)?
+        assert hits.len() == 1
+        assert hits[0].doc_name == "contrato_2025.txt"
+        assert hits[0].page_num == 1
+
+        // OR fallback when one term does not exist
+        let broad = search_chunks("factura extraterrestre", 5)?
+        assert broad.len() == 1
+        assert broad[0].doc_name == "manual.md"
+
+        // Delete removes doc and FTS index
+        let del_id = hits[0].doc_id
+        assert delete_doc(del_id)?
+        assert list_docs()?.len() == 1
+        assert search_chunks("penalidad", 5)?.is_empty()
+    }
+}
+
+test "ingest_dir walks MemFs folders recursively" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        std.sys.Fs.make_dir_all("/empresa/contratos")?
+        std.sys.write_text("/empresa/contratos/acme.txt", "Acuerdo comercial con Acme por mantenimiento anual.")?
+        std.sys.write_text("/empresa/notas.md", "Presupuesto aprobado para servidor local.")?
+        std.sys.write_text("/empresa/ignorado.bin", "binary")?
+
+        let summary = ingest_dir("/empresa")?
+        assert summary.indexed == 2
+        assert summary.failed == 0
+        assert search_chunks("mantenimiento acme", 5)?.len() == 1
+    }
+}
+
+test "ask_ollama uses stubbed http client cleanly" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            r#"{"choices":[{"message":{"content":"La penalidad es del 5% mensual [contrato_2025.txt, pag. 1]."}}]}"#,
+        )
+        let hits: Vec<SearchHit> = [
+            SearchHit {
+                chunk_id: 1,
+                doc_id: 1,
+                doc_name: "contrato_2025.txt",
+                doc_path: "/docs/contrato_2025.txt",
+                page_num: 1,
+                chunk_idx: 0,
+                content: "La penalidad por demora es del 5% mensual.",
+                score: 8.5,
+            },
+        ]
+        let ans = ask_ollama("http://127.0.0.1:8081", "qwen2.5-1.5b", "cual es la penalidad?", hits.view_of())?
+        assert ans.contains("5% mensual")
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}

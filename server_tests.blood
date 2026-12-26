@@ -1,0 +1,116 @@
+namespace bloodrag
+
+priv fn body_str(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone(),
+        .Bytes(bs) => std.text.from_utf8_lossy(bs.view_of()),
+        _ => "",
+    }
+}
+
+test "http api serves UI, uploads PDF, searches locally, calls Ollama stub, and deletes" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+        App.Rag,
+    } {
+        init_schema()?
+
+        // 1. UI HTML
+        let home = http.call(.Get, "/")
+        assert home.status == 200
+        assert body_str(home).contains("BloodRAG")
+
+        // 2. Upload text document via raw body
+        let up = http.call(
+            .Post,
+            "/api/upload?name=Contrato%20Alpha.txt",
+            "",
+            "Contrato Alpha 2026: garantia extendida de 24 meses para todos los equipos.",
+        )
+        assert up.status == 200
+        let up_res = std.json.decode<IngestFileResult>(body_str(up))?
+        assert up_res.status == "indexed"
+        assert up_res.name == "Contrato Alpha.txt"
+
+        // 3. List docs
+        let list_res = http.call(.Get, "/api/docs")
+        assert list_res.status == 200
+        let listed = std.json.decode<DocsListRes>(body_str(list_res))?
+        assert listed.docs.len() == 1
+        assert listed.total_chunks == 1
+        let doc_id = listed.docs[0].id
+
+        // 4. Ask offline (no Ollama)
+        let ask_off = http.call(.Post, "/api/ask", "", r#"{"question":"garantia extendida"}"#)
+        assert ask_off.status == 200
+        let off_data = std.json.decode<AskRes>(body_str(ask_off))?
+        assert !off_data.ollama_used
+        assert !off_data.used_overview
+        assert off_data.hits.len() == 1
+        assert off_data.hits[0].doc_name == "Contrato Alpha.txt"
+
+        // 4b. Broad question ("de que se trata") falls back to document overview chunks
+        let ask_broad = http.call(.Post, "/api/ask", "", r#"{"question":"de que se trata"}"#)
+        assert ask_broad.status == 200
+        let broad_data = std.json.decode<AskRes>(body_str(ask_broad))?
+        assert broad_data.used_overview
+        assert broad_data.hits.len() == 1
+        assert broad_data.hits[0].doc_name == "Contrato Alpha.txt"
+
+        // 5. Ask with local LLM enabled (OpenAI/llama-server stub)
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            r#"{"choices":[{"message":{"content":"La garantia extendida es de 24 meses [Contrato Alpha.txt, pag. 1]."}}]}"#,
+        )
+        let ask_ai = http.call(
+            .Post,
+            "/api/ask",
+            "",
+            r#"{"question":"cuanto dura la garantia?","use_ollama":true,"model":"qwen2.5-1.5b"}"#,
+        )
+        assert ask_ai.status == 200
+        let ai_data = std.json.decode<AskRes>(body_str(ask_ai))?
+        assert ai_data.ollama_used
+        assert ai_data.answer.contains("24 meses")
+
+        // 6. Probe local LLM models endpoint (/v1/models)
+        http.ClientStubCtrl.on_get(
+            "/v1/models",
+            200,
+            r#"{"data":[{"id":"qwen2.5-1.5b-instruct-q4_k_m.gguf"}]}"#,
+        )
+        let mods = http.call(.Get, "/api/ollama/models")
+        assert mods.status == 200
+        let mod_data = std.json.decode<OllamaModelsRes>(body_str(mods))?
+        assert mod_data.ok
+        assert mod_data.models.len() == 1
+
+        // 7. Delete document
+        let del = http.call(.Delete, "/api/docs/$doc_id")
+        assert del.status == 200
+        let del_data = std.json.decode<DeleteRes>(body_str(del))?
+        assert del_data.deleted
+
+        let after_list = std.json.decode<DocsListRes>(body_str(http.call(.Get, "/api/docs")))?
+        assert after_list.docs.is_empty()
+
+        // 8. Index folder persists active_dir, and DELETE /api/docs clears everything
+        std.sys.Fs.make_dir_all("/pdfs_empresa")?
+        std.sys.write_text("/pdfs_empresa/poliza.txt", "Poliza anual de seguro contra incendios.")?
+        let idx = http.call(.Post, "/api/index-dir", "", r#"{"dir":"/pdfs_empresa"}"#)
+        assert idx.status == 200
+        let with_dir = std.json.decode<DocsListRes>(body_str(http.call(.Get, "/api/docs")))?
+        assert with_dir.active_dir == "/pdfs_empresa"
+        assert with_dir.docs.len() == 1
+
+        let clr = http.call(.Delete, "/api/docs")
+        assert clr.status == 200
+        let empty_again = std.json.decode<DocsListRes>(body_str(http.call(.Get, "/api/docs")))?
+        assert empty_again.docs.is_empty()
+    }
+}
