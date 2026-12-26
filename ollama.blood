@@ -1,0 +1,469 @@
+namespace bloodrag
+
+@derive(std.Json)
+priv struct ChatMessage {
+    role: str
+    content: str
+}
+
+@derive(std.Json)
+priv struct ChatCompletionReq {
+    model: str
+    messages: Vec<ChatMessage>
+    temperature: f64 = 0.2
+    max_tokens: u64 = 450
+}
+
+@derive(std.Json)
+priv struct ChatChoiceMsg {
+    content: str = ""
+}
+
+@derive(std.Json)
+priv struct ChatChoice {
+    message: ChatChoiceMsg = ChatChoiceMsg {}
+}
+
+@derive(std.Json)
+priv struct ChatCompletionRes {
+    choices: Vec<ChatChoice> = []
+}
+
+@derive(std.Json)
+priv struct OpenAiModelEntry {
+    id: str = ""
+}
+
+@derive(std.Json)
+priv struct OpenAiModelsRes {
+    data: Vec<OpenAiModelEntry> = []
+}
+
+@derive(std.Json)
+priv struct OllamaGenerateReq {
+    model: str
+    prompt: str
+    stream: bool = false
+}
+
+@derive(std.Json)
+priv struct OllamaGenerateRes {
+    response: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OllamaModelItem {
+    pub name: str
+}
+
+@derive(std.Json)
+priv struct OllamaTagsRes {
+    models: Vec<OllamaModelItem> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OllamaStartRes {
+    pub ok: bool
+    pub already_running: bool
+    pub models: Vec<str>
+    pub message: str
+}
+
+priv fn clip_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = s.floor_char_boundary(max_bytes)
+    let v: view str = s[0..cut]
+    "${v}..."
+}
+
+pub fn build_rag_prompt(question: str, hits: [SearchHit]) -> str {
+    let out = std.bytes.Bytes.with_capacity(1800)
+    out.push_str("FRAGMENTOS DE DOCUMENTOS:\n")
+    let max_hits = if hits.len() > 3 { 3u64 } else { hits.len() }
+    for i in 0..max_hits {
+        let h = hits[i]
+        out.push_str("--- Fuente ")
+        out.push_u64(i + 1)
+        out.push_str(": [")
+        out.push_str(h.doc_name)
+        out.push_str(", pag. ")
+        out.push_i64(h.page_num)
+        out.push_str("] ---\n")
+        out.push_str(clip_utf8(h.content, 520))
+        out.push_str("\n\n")
+    }
+    out.push_str("PREGUNTA: ")
+    out.push_str(question)
+    out.to_str() ?? ""
+}
+
+priv fn rag_system_prompt() -> str {
+    "Eres un asistente tecnico en espanol. Responde de forma clara, precisa y concisa usando UNICAMENTE los fragmentos de documentos provistos. Si la pregunta es general (como 'de que trata'), resume los temas principales que aparecen en los fragmentos. Si algo no aparece en los fragmentos, indicalo. Cita las fuentes con el formato [Archivo, pag. N]."
+}
+
+priv fn trim_trailing_slash(url: str) -> str {
+    let trimmed = url.trim()
+    if trimmed.ends_with("/") && trimmed.len() > 1 {
+        let v: view str = trimmed[0..(trimmed.len() - 1)]
+        v.to_owned()
+    } else {
+        trimmed
+    }
+}
+
+priv fn ask_via_openai_chat(base: str, model: str, question: str, hits: [SearchHit]) -> Option<str>
+    needs { http.Client }
+    fails { RagError }
+{
+    let url = "$base/v1/chat/completions"
+    let payload = ChatCompletionReq {
+        model: model.clone(),
+        messages: [
+            ChatMessage { role: "system", content: rag_system_prompt() },
+            ChatMessage { role: "user", content: build_rag_prompt(question, hits) },
+        ],
+        temperature: 0.2,
+        max_tokens: 260,
+    }
+    let req = http.ClientRequest.post(url)
+        .with_json(payload)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 5_000,
+            headers_ms: 150_000,
+            idle_ms: 150_000,
+            total_ms: 180_000,
+        })
+        .with_max_response_bytes(4 * 1024 * 1024)
+
+    let resp = http.Client.execute(req) catch {
+        e => fail RagError { message: "No se pudo conectar con la IA local en $base (${http.ClientError.describe(e)}). Pulsa 'Iniciar IA local'." }
+    }
+    if resp.status == 404 {
+        return .None
+    }
+    if !resp.is_ok() {
+        let body = resp.text() ?? ""
+        fail RagError { message: "La IA local devolvio HTTP ${resp.status}: $body" }
+    }
+    let parsed = resp.json<ChatCompletionRes>() catch {
+        e => fail RagError { message: "Respuesta invalida de /v1/chat/completions: ${http.ClientError.describe(e)}" }
+    }
+    if parsed.choices.is_empty() {
+        fail RagError { message: "La IA local devolvio una respuesta vacia." }
+    }
+    .Some(parsed.choices[0].message.content.trim())
+}
+
+/// Calls a local LLM server (`llama-server` / OpenAI-compatible `/v1/chat/completions` first, then Ollama `/api/generate`).
+pub fn ask_ollama(ollama_url: str, model: str, question: str, hits: [SearchHit]) -> str
+    needs { http.Client }
+    fails { RagError }
+{
+    let base = trim_trailing_slash(ollama_url)
+    let chosen_model = if model.trim().is_empty() { "qwen2.5-1.5b" } else { model.trim() }
+
+    if ask_via_openai_chat(base, chosen_model, question, hits)? is .Some(answer) {
+        return answer
+    }
+
+    // Fallback to Ollama native /api/generate
+    let url = "$base/api/generate"
+    let full_prompt = "${rag_system_prompt()}\n\n${build_rag_prompt(question, hits)}\n\nRESPUESTA:"
+    let payload = OllamaGenerateReq {
+        model: chosen_model,
+        prompt: full_prompt,
+        stream: false,
+    }
+    let req = http.ClientRequest.post(url)
+        .with_json(payload)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 5_000,
+            headers_ms: 150_000,
+            idle_ms: 150_000,
+            total_ms: 180_000,
+        })
+        .with_max_response_bytes(4 * 1024 * 1024)
+
+    let resp = http.Client.execute(req) catch {
+        e => fail RagError { message: "No se pudo conectar con la IA local en $base (${http.ClientError.describe(e)})." }
+    }
+    if !resp.is_ok() {
+        let body = resp.text() ?? ""
+        fail RagError { message: "El servidor IA devolvio HTTP ${resp.status}: $body" }
+    }
+    let parsed = resp.json<OllamaGenerateRes>() catch {
+        e => fail RagError { message: "Respuesta invalida de /api/generate: ${http.ClientError.describe(e)}" }
+    }
+    parsed.response.trim()
+}
+
+priv fn clean_model_display(raw: str) -> str {
+    let last_sep: u64 = 0
+    let found = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '\\' || b == '/' {
+            last_sep = i + 1
+            found = true
+        }
+    }
+    if found && last_sep < raw.len() {
+        let v: view str = raw[last_sep..]
+        v.to_owned()
+    } else {
+        raw.clone()
+    }
+}
+
+/// Lists models from `/v1/models` (llama-server / OpenAI / Ollama) or falls back to `/api/tags` (Ollama).
+pub fn list_ollama_models(ollama_url: str) -> Vec<str>
+    needs { http.Client }
+    fails { RagError }
+{
+    let base = trim_trailing_slash(ollama_url)
+
+    let req_v1 = http.ClientRequest.get("$base/v1/models")
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 800,
+            headers_ms: 2_000,
+            idle_ms: 2_000,
+            total_ms: 2_500,
+        })
+        .with_max_response_bytes(1024 * 1024)
+
+    if (try http.Client.execute(req_v1)) is .Ok(resp_v1) {
+        if resp_v1.is_ok() {
+            if (try resp_v1.json<OpenAiModelsRes>()) is .Ok(parsed) {
+                let names: Vec<str> = []
+                for i in 0..parsed.data.len() {
+                    if !parsed.data[i].id.is_empty() {
+                        names.push(clean_model_display(parsed.data[i].id))
+                    }
+                }
+                if !names.is_empty() {
+                    return names
+                }
+            }
+        }
+    }
+
+    let req = http.ClientRequest.get("$base/api/tags")
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 800,
+            headers_ms: 2_000,
+            idle_ms: 2_000,
+            total_ms: 2_500,
+        })
+        .with_max_response_bytes(1024 * 1024)
+
+    let resp = http.Client.execute(req) catch {
+        e => fail RagError { message: "IA local apagada en $base (${http.ClientError.describe(e)})" }
+    }
+    if !resp.is_ok() {
+        fail RagError { message: "El servidor IA devolvio HTTP ${resp.status}" }
+    }
+    let parsed = resp.json<OllamaTagsRes>() catch {
+        e => fail RagError { message: "No se pudo leer /api/tags: ${http.ClientError.describe(e)}" }
+    }
+    let names: Vec<str> = []
+    for i in 0..parsed.models.len() {
+        names.push(parsed.models[i].name.clone())
+    }
+    names
+}
+
+priv fn win_parent_dir(path: str) -> str {
+    let last_sep: u64 = 0
+    let found = false
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '\\' || b == '/' {
+            last_sep = i
+            found = true
+        }
+    }
+    if found && last_sep > 0 {
+        let v: view str = path[0..last_sep]
+        v.to_owned()
+    } else {
+        "."
+    }
+}
+
+priv fn probe_llm_dir(dir: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let exe = "$dir\\llama-server.exe"
+    if !(std.sys.Fs.exists(exe) ?? false) {
+        return .None
+    }
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(es) => es,
+        .Err(_) => return .None,
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        let lower = std.text.ascii_lower_str(name)
+        if lower.ends_with(".gguf") {
+            return .Some((exe, "$dir\\$name"))
+        }
+    }
+    .None
+}
+
+priv fn find_local_llama_and_model() -> Option<(str, str)> needs { std.sys.Fs, std.sys.Process } {
+    let self_exe = std.sys.Process.self_path() ?? ""
+    if !self_exe.is_empty() {
+        let base_dir = win_parent_dir(self_exe)
+        if probe_llm_dir("$base_dir\\llm") is .Some(pair) {
+            return .Some(pair)
+        }
+    }
+    probe_llm_dir("llm")
+}
+
+priv fn find_ollama_exe() -> Option<str> needs { std.sys.Process } {
+    let ps = r#"$c = Get-Command ollama -ErrorAction SilentlyContinue; if ($c) { [Console]::Write($c.Source) } else { foreach ($p in @("$env:LOCALAPPDATA\Programs\Ollama\ollama.exe", "C:\Program Files\Ollama\ollama.exe")) { if (Test-Path $p) { [Console]::Write($p); break } } }"#
+    let cmd = std.sys.command("powershell.exe")
+    cmd.args = ["-NoProfile", "-Command", ps]
+    cmd.timeout_ns = 10_000_000_000
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o,
+        .Err(_) => return .None,
+    }
+    let found = out.stdout.trim()
+    if found.is_empty() { .None } else { .Some(found) }
+}
+
+priv fn is_llama_health_ok(base: str) -> bool needs { http.Client } {
+    let req = http.ClientRequest.get("$base/health")
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 500,
+            headers_ms: 1_000,
+            idle_ms: 1_000,
+            total_ms: 1_500,
+        })
+        .with_max_response_bytes(4096)
+    if (try http.Client.execute(req)) is .Ok(resp) {
+        resp.status == 200
+    } else {
+        false
+    }
+}
+
+pub fn start_ollama_service(ollama_url: str) -> OllamaStartRes
+    needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let base = trim_trailing_slash(ollama_url)
+    if (try list_ollama_models(base)) is .Ok(models) {
+        return OllamaStartRes {
+            ok: true,
+            already_running: true,
+            models,
+            message: "La IA local ya estaba encendida.",
+        }
+    }
+
+    // 1. Prefer ultra-lightweight bundled llama-server.exe + GGUF model in .\llm\
+    if find_local_llama_and_model() is .Some(pair) {
+        let exe = pair.0
+        let model_path = pair.1
+        let llm_dir = win_parent_dir(exe)
+        let launch_ps = "$$s = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly; $$c = '\"${exe}\" -m \"${model_path}\" --host 127.0.0.1 --port 8081 -c 2048 -np 1 -t 4 -ngl 0 --no-ui --no-warmup'; Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $$c; CurrentDirectory = '${llm_dir}'; ProcessStartupInformation = $$s } | Out-Null"
+        let cmd = std.sys.command("powershell.exe")
+        cmd.args = ["-NoProfile", "-Command", launch_ps]
+        cmd.timeout_ns = 10_000_000_000
+        let _ = match try std.sys.Process.run_status(cmd) {
+            .Ok(_) => true,
+            .Err(_) => return OllamaStartRes {
+                ok: false,
+                already_running: false,
+                models: [],
+                message: "No se pudo lanzar llama-server.exe.",
+            },
+        }
+        // Poll /health cleanly (typically ready in ~3.5-5s on CPU)
+        for _ in 0..30u64 {
+            std.sys.Clock.sleep(std.time.millis(400))
+            if is_llama_health_ok(base) {
+                let models = (try list_ollama_models(base)).ok() ?? [clean_model_display(model_path)]
+                return OllamaStartRes {
+                    ok: true,
+                    already_running: false,
+                    models,
+                    message: "IA local lista.",
+                }
+            }
+        }
+        return OllamaStartRes {
+            ok: false,
+            already_running: false,
+            models: [],
+            message: "Se lanzo llama-server pero sigue cargando el modelo. Espera unos segundos y pulsa 'Comprobar'.",
+        }
+    }
+
+    // 2. Fallback: launch Ollama if installed
+    let exe = match find_ollama_exe() {
+        .Some(p) => p,
+        .None => return OllamaStartRes {
+            ok: false,
+            already_running: false,
+            models: [],
+            message: "No se encontro llm\\llama-server.exe ni Ollama instalado.",
+        },
+    }
+
+    let launch_ps = "$$s = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly; Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '\"${exe}\" serve'; ProcessStartupInformation = $$s } | Out-Null"
+    let cmd = std.sys.command("powershell.exe")
+    cmd.args = ["-NoProfile", "-Command", launch_ps]
+    cmd.timeout_ns = 10_000_000_000
+    let _ = match try std.sys.Process.run_status(cmd) {
+        .Ok(_) => true,
+        .Err(_) => return OllamaStartRes {
+            ok: false,
+            already_running: false,
+            models: [],
+            message: "No se pudo lanzar ollama.exe ($exe).",
+        },
+    }
+
+    for _ in 0..8u64 {
+        std.sys.Clock.sleep(std.time.millis(500))
+        if (try list_ollama_models(ollama_url)) is .Ok(models) {
+            return OllamaStartRes {
+                ok: true,
+                already_running: false,
+                models,
+                message: "Ollama iniciado correctamente.",
+            }
+        }
+    }
+
+    OllamaStartRes {
+        ok: false,
+        already_running: false,
+        models: [],
+        message: "Se lanzo Ollama pero todavia no responde en $ollama_url.",
+    }
+}
+
+pub fn stop_local_llm() -> OllamaStartRes needs { std.sys.Process } {
+    let ps = "Get-Process -Name 'llama-server' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue"
+    let cmd = std.sys.command("powershell.exe")
+    cmd.args = ["-NoProfile", "-Command", ps]
+    cmd.timeout_ns = 10_000_000_000
+    let _ = match try std.sys.Process.run_status(cmd) {
+        .Ok(_) => true,
+        .Err(_) => return OllamaStartRes {
+            ok: false,
+            already_running: false,
+            models: [],
+            message: "No se pudo detener llama-server.",
+        },
+    }
+    OllamaStartRes {
+        ok: true,
+        already_running: false,
+        models: [],
+        message: "IA local detenida (RAM liberada).",
+    }
+}
