@@ -1,0 +1,14 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+*.db
+*.db-wal
+*.db-shm
+*.gguf
+llm/
+/bloodrag
