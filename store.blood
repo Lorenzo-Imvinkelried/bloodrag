@@ -1,0 +1,707 @@
+namespace bloodrag
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct DocInfo {
+    pub id: i64
+    pub name: str
+    pub path: str
+    pub content_hash: str
+    pub page_count: i64
+    pub chunk_count: i64
+    pub indexed_at: i64
+}
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct SearchHit {
+    pub chunk_id: i64
+    pub doc_id: i64
+    pub doc_name: str
+    pub doc_path: str
+    pub page_num: i64
+    pub chunk_idx: i64
+    pub content: str
+    pub score: f64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct IngestFileResult {
+    pub name: str
+    pub path: str
+    pub status: str
+    pub pages: i64
+    pub chunks: i64
+    pub message: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct IngestSummary {
+    pub indexed: u64
+    pub skipped: u64
+    pub failed: u64
+    pub total_chunks: u64
+    pub files: Vec<IngestFileResult>
+}
+
+@derive(sql.Row)
+priv struct ExistingDoc {
+    id: i64
+    content_hash: str
+    page_count: i64
+    chunk_count: i64
+}
+
+@derive(Copy, sql.Row, Show)
+priv struct IdRow {
+    id: i64
+}
+
+@derive(Copy, sql.Row)
+priv struct CountRow {
+    total: i64
+}
+
+@derive(sql.Row)
+priv struct SettingRow {
+    value: str
+}
+
+@derive(Show)
+pub struct RagError {
+    pub message: str
+}
+
+priv const HEX_DIGITS: [u8; 16] = b"0123456789abcdef"
+
+pub fn hex_blake3(data: [u8]) -> str {
+    let digest = std.hash.blake3(data)
+    let buf = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32u64 {
+        let b = digest[i]
+        buf.push_byte(HEX_DIGITS[((b >> 4) & 15).to_u64()])
+        buf.push_byte(HEX_DIGITS[(b & 15).to_u64()])
+    }
+    buf.to_str() ?? ""
+}
+
+pub fn init_schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+        CREATE TABLE IF NOT EXISTS docs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            path TEXT NOT NULL UNIQUE,
+            content_hash TEXT NOT NULL,
+            page_count INTEGER NOT NULL,
+            chunk_count INTEGER NOT NULL,
+            indexed_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS chunks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_id INTEGER NOT NULL,
+            page_num INTEGER NOT NULL,
+            chunk_idx INTEGER NOT NULL,
+            content TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id);
+        CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(content, doc_name);
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+    """)?
+}
+
+pub fn get_setting(key: str) -> str needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_opt<SettingRow>(
+        "SELECT value FROM settings WHERE key = ?",
+        [sql.text(key)],
+    )?
+    if row is .Some(r) { r.value } else { "" }
+}
+
+pub fn set_setting(key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM settings WHERE key = ?", [sql.text(key)])?
+    let _ = sql.exec(
+        "INSERT INTO settings(key, value) VALUES(?, ?)",
+        [sql.text(key), sql.text(value)],
+    )?
+}
+
+pub fn clear_all_docs() needs { sql.Db } fails { sql.Error } {
+    let ids = sql.query_as<IdRow>("SELECT id FROM chunks", [])?
+    for i in 0..ids.len() {
+        let _ = sql.exec("DELETE FROM chunks_fts WHERE rowid = ?", [sql.int(ids[i].id)])?
+    }
+    let _ = sql.exec("DELETE FROM chunks", [])?
+    let _ = sql.exec("DELETE FROM docs", [])?
+}
+
+/// Normalizes runs of whitespace and control characters into single spaces while keeping paragraph breaks.
+pub fn normalize_text(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let pending_space = false
+    let newlines: u64 = 0
+    let has_content = false
+    let n = raw.len()
+    for i in 0..n {
+        let b = raw.byte(i)
+        if b == '\n' {
+            newlines += 1
+            pending_space = false
+        } else if b == '\r' || b == '\t' || b == ' ' || b < 32 {
+            if newlines == 0 && has_content {
+                pending_space = true
+            }
+        } else {
+            if has_content {
+                if newlines >= 2 {
+                    out.push_byte('\n')
+                    out.push_byte('\n')
+                } else if newlines == 1 || pending_space {
+                    out.push_byte(' ')
+                }
+            }
+            out.push_byte(b)
+            has_content = true
+            pending_space = false
+            newlines = 0
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Splits text into UTF-8-safe overlapping chunks targeting `max_bytes` bytes with `overlap` bytes of context.
+pub fn chunk_text(text: str, max_bytes: u64, overlap: u64) -> Vec<str> {
+    let clean = normalize_text(text)
+    if clean.is_empty() { return [] }
+    let limit = if max_bytes < 100 { 100 } else { max_bytes }
+    let ov = if overlap >= limit / 2 { limit / 4 } else { overlap }
+    let total = clean.len()
+    if total <= limit {
+        return [clean]
+    }
+
+    let chunks: Vec<str> = []
+    let start: u64 = 0
+    loop {
+        if start >= total { break }
+        let raw_end = if start + limit >= total { total } else { start + limit }
+        let end = clean.floor_char_boundary(raw_end)
+        if end < total && end > start {
+            // Prefer breaking at paragraph break or whitespace near the end of the window
+            let min_cut = clean.floor_char_boundary(start + (limit * 6) / 10)
+            let cut = find_break_pos(clean, min_cut, end)
+            if cut > start {
+                end = cut
+            }
+        }
+        if end <= start {
+            // Fallback: advance at least one UTF-8 character
+            let next_pos = start + 1
+            while next_pos < total && !clean.is_char_boundary(next_pos) {
+                next_pos += 1
+            }
+            end = next_pos
+        }
+        let slice_view: view str = clean[start..end]
+        let piece = slice_view.trim()
+        if !piece.is_empty() {
+            chunks.push(move piece)
+        }
+        if end >= total { break }
+        let next_start = if end > ov { end - ov } else { end }
+        let aligned = clean.floor_char_boundary(next_start)
+        // Advance past partial UTF-8 word if we landed mid-word
+        let snapped = snap_forward_to_word(clean, aligned, end)
+        start = if snapped <= start { end } else { snapped }
+    }
+    chunks
+}
+
+priv fn find_break_pos(s: str, min_pos: u64, max_pos: u64) -> u64 {
+    let i = max_pos
+    while i > min_pos {
+        i -= 1
+        let b = s.byte(i)
+        if b == '\n' || b == ' ' {
+            return i
+        }
+    }
+    max_pos
+}
+
+priv fn snap_forward_to_word(s: str, pos: u64, limit: u64) -> u64 {
+    if pos == 0 || pos >= limit { return pos }
+    let prev = s.byte(pos - 1)
+    if prev == ' ' || prev == '\n' { return pos }
+    let i = pos
+    while i < limit {
+        let b = s.byte(i)
+        if b == ' ' || b == '\n' {
+            return if i + 1 < limit { i + 1 } else { pos }
+        }
+        i += 1
+    }
+    pos
+}
+
+priv fn has_ext_ci(name: str, ext: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower.ends_with(ext)
+}
+
+pub fn is_supported_file(name: str) -> bool {
+    has_ext_ci(name, ".pdf") || has_ext_ci(name, ".txt") || has_ext_ci(name, ".md")
+}
+
+/// Extracts text per 1-based page from PDF, TXT, or MD bytes.
+pub fn extract_pages_from_bytes(name: str, data: [u8]) -> Vec<str> fails { RagError } {
+    if has_ext_ci(name, ".pdf") {
+        extract_pdf_pages_unicode(data)?
+    } else if has_ext_ci(name, ".txt") || has_ext_ci(name, ".md") {
+        [std.text.from_utf8_lossy(data)]
+    } else {
+        fail RagError { message: "Formato no soportado (usa .pdf, .txt o .md): $name" }
+    }
+}
+
+priv fn delete_doc_chunks(doc_id: i64) needs { sql.Db } fails { sql.Error } {
+    let ids = sql.query_as<IdRow>(
+        "SELECT id FROM chunks WHERE doc_id = ?",
+        [sql.int(doc_id)],
+    )?
+    for i in 0..ids.len() {
+        let _ = sql.exec("DELETE FROM chunks_fts WHERE rowid = ?", [sql.int(ids[i].id)])?
+    }
+    let _ = sql.exec("DELETE FROM chunks WHERE doc_id = ?", [sql.int(doc_id)])?
+}
+
+pub fn delete_doc(doc_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    delete_doc_chunks(doc_id)?
+    let deleted = sql.exec("DELETE FROM docs WHERE id = ?", [sql.int(doc_id)])?
+    deleted > 0
+}
+
+pub fn ingest_bytes(name: str, path: str, data: [u8]) -> IngestFileResult
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock }
+    fails { sql.Error }
+{
+    let hash = hex_blake3(data)
+    let existing = sql.query_opt<ExistingDoc>(
+        "SELECT id, content_hash, page_count, chunk_count FROM docs WHERE path = ?",
+        [sql.text(path)],
+    )?
+    if existing is .Some(prev) {
+        if prev.content_hash == hash {
+            return IngestFileResult {
+                name: name.clone(),
+                path: path.clone(),
+                status: "skipped",
+                pages: prev.page_count,
+                chunks: prev.chunk_count,
+                message: "Sin cambios (ya indexado)",
+            }
+        }
+        // Content changed: replace previous doc & chunks
+        delete_doc_chunks(prev.id)?
+        let _ = sql.exec("DELETE FROM docs WHERE id = ?", [sql.int(prev.id)])?
+    }
+
+    let pages = match try extract_pages_from_bytes(name, data) {
+        .Ok(p) => p,
+        .Err(e) => return IngestFileResult {
+            name: name.clone(),
+            path: path.clone(),
+            status: "error",
+            pages: 0,
+            chunks: 0,
+            message: e.message,
+        },
+    }
+
+    let page_count = pages.len().to_i64()
+    let now_s = (std.sys.Clock.now() / 1_000_000_000).to_i64()
+
+    let all_chunks: Vec<(i64, str)> = []
+    for p_idx in 0..pages.len() {
+        let page_num = (p_idx + 1).to_i64()
+        let pieces = chunk_text(pages[p_idx].clone(), 900, 140)
+        for c_idx in 0..pieces.len() {
+            all_chunks.push((page_num, pieces[c_idx].clone()))
+        }
+    }
+
+    if all_chunks.is_empty() {
+        return IngestFileResult {
+            name: name.clone(),
+            path: path.clone(),
+            status: "empty",
+            pages: page_count,
+            chunks: 0,
+            message: "Sin texto extraible (posible PDF escaneado como imagen)",
+        }
+    }
+
+    let chunk_count = all_chunks.len().to_i64()
+    let _ = sql.exec(
+        "INSERT INTO docs(name, path, content_hash, page_count, chunk_count, indexed_at) VALUES(?, ?, ?, ?, ?, ?)",
+        [
+            sql.text(name),
+            sql.text(path),
+            sql.text(hash),
+            sql.int(page_count),
+            sql.int(chunk_count),
+            sql.int(now_s),
+        ],
+    )?
+    let doc_id = sql.sqlite.Sqlite.last_insert_rowid()?
+
+    for idx in 0..all_chunks.len() {
+        let pair = all_chunks[idx]
+        let page_num = pair.0
+        let _ = sql.exec(
+            "INSERT INTO chunks(doc_id, page_num, chunk_idx, content) VALUES(?, ?, ?, ?)",
+            [sql.int(doc_id), sql.int(page_num), sql.int(idx.to_i64()), sql.text(pair.1)],
+        )?
+        let cid = sql.sqlite.Sqlite.last_insert_rowid()?
+        let _ = sql.exec(
+            "INSERT INTO chunks_fts(rowid, content, doc_name) VALUES(?, ?, ?)",
+            [sql.int(cid), sql.text(pair.1), sql.text(name)],
+        )?
+    }
+
+    IngestFileResult {
+        name: name.clone(),
+        path: path.clone(),
+        status: "indexed",
+        pages: page_count,
+        chunks: chunk_count,
+        message: "Indexado correctamente",
+    }
+}
+
+priv fn collect_files_recursive(dir: str, mut out: Vec<(str, str)>, depth: u64) needs { std.sys.Fs } {
+    if depth > 12 { return }
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(es) => es,
+        .Err(_) => return,
+    }
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if entry.name.starts_with(".") { continue }
+        let full = std.path.join(dir, entry.name)
+        match entry.kind {
+            .Dir => collect_files_recursive(full, mut out, depth + 1),
+            .File => {
+                if is_supported_file(entry.name) {
+                    out.push((entry.name.clone(), full))
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+pub fn ingest_dir(dir: str) -> IngestSummary
+    needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite, std.sys.Clock }
+    fails { sql.Error, RagError }
+{
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        fail RagError { message: "La carpeta no existe: $dir" }
+    }
+    let found: Vec<(str, str)> = []
+    collect_files_recursive(dir, mut found, 0)
+
+    let indexed: u64 = 0
+    let skipped: u64 = 0
+    let failed: u64 = 0
+    let total_chunks: u64 = 0
+    let results: Vec<IngestFileResult> = []
+
+    for i in 0..found.len() {
+        let item = found[i]
+        let name = item.0.clone()
+        let path = item.1.clone()
+        let bytes = match try std.sys.Fs.read(path) {
+            .Ok(b) => b,
+            .Err(e) => {
+                failed += 1
+                results.push(IngestFileResult {
+                    name,
+                    path,
+                    status: "error",
+                    pages: 0,
+                    chunks: 0,
+                    message: "Error de lectura: ${e.path}",
+                })
+                continue
+            }
+        }
+        let res = ingest_bytes(name, path, bytes.view_of())?
+        if res.status == "indexed" {
+            indexed += 1
+            total_chunks += res.chunks.to_u64()
+        } else if res.status == "skipped" {
+            skipped += 1
+        } else {
+            failed += 1
+        }
+        results.push(move res)
+    }
+
+    IngestSummary {
+        indexed,
+        skipped,
+        failed,
+        total_chunks,
+        files: results,
+    }
+}
+
+pub fn list_docs() -> Vec<DocInfo> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<DocInfo>(
+        "SELECT id, name, path, content_hash, page_count, chunk_count, indexed_at FROM docs ORDER BY id DESC",
+        [],
+    )?
+}
+
+pub fn total_chunks_count() -> i64 needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_opt<CountRow>("SELECT count(*) AS total FROM chunks", [])?
+    if row is .Some(r) { r.total } else { 0 }
+}
+
+priv fn is_token_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b >= 128
+}
+
+priv fn is_stopword(w: str) -> bool {
+    w == "el" || w == "la" || w == "los" || w == "las" || w == "un" || w == "una"
+        || w == "unos" || w == "unas" || w == "de" || w == "del" || w == "en"
+        || w == "y" || w == "o" || w == "a" || w == "al" || w == "que" || w == "es"
+        || w == "son" || w == "por" || w == "para" || w == "con" || w == "sin"
+        || w == "se" || w == "su" || w == "sus" || w == "lo" || w == "le" || w == "les"
+        || w == "me" || w == "mi" || w == "como" || w == "cual" || w == "cuales"
+        || w == "donde" || w == "cuando" || w == "quien" || w == "sobre" || w == "entre"
+        || w == "esta" || w == "este" || w == "estos" || w == "estas" || w == "hay"
+        || w == "dice" || w == "the" || w == "and" || w == "for" || w == "with"
+        || w == "what" || w == "how" || w == "does" || w == "not" || w == "near"
+}
+
+/// Extracts clean searchable terms from a natural-language question.
+pub fn extract_query_terms(question: str) -> Vec<str> {
+    let all_terms: Vec<str> = []
+    let filtered: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let n = question.len()
+    for i in 0..=n {
+        let is_tok = if i < n { is_token_byte(question.byte(i)) } else { false }
+        if is_tok {
+            let b = question.byte(i)
+            let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            cur.push_byte(lb)
+        } else if !cur.is_empty() {
+            let term = std.text.from_utf8_lossy(cur.view_of())
+            cur.clear()
+            if term.len() >= 2 && !all_terms.contains(term) {
+                all_terms.push(term.clone())
+                if !is_stopword(term) {
+                    filtered.push(move term)
+                }
+            }
+        }
+    }
+    if !filtered.is_empty() { filtered } else { all_terms }
+}
+
+priv fn join_fts_space(terms: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..terms.len() {
+        if i > 0 {
+            out.push_byte(' ')
+        }
+        out.push_str(terms[i])
+        out.push_byte('*')
+    }
+    out.to_str() ?? ""
+}
+
+@derive(sql.Row)
+priv struct ChunkDetailRow {
+    chunk_id: i64
+    doc_id: i64
+    doc_name: str
+    doc_path: str
+    page_num: i64
+    chunk_idx: i64
+    content: str
+}
+
+priv fn count_occurrences_ci(haystack_lower: str, needle: str) -> u64 {
+    if needle.is_empty() || haystack_lower.len() < needle.len() { return 0 }
+    let count: u64 = 0
+    let pos: u64 = 0
+    loop {
+        match try haystack_lower.find_from(needle, pos) {
+            .Ok(at) => {
+                count += 1
+                pos = at + needle.len()
+                if pos >= haystack_lower.len() { break }
+            }
+            .Err(_) => break,
+        }
+    }
+    count
+}
+
+priv fn score_hit(content: str, doc_name: str, terms: [str]) -> f64 {
+    let lower_body = std.text.ascii_lower_str(content)
+    let lower_name = std.text.ascii_lower_str(doc_name)
+    let score: f64 = 0.0
+    let matched_terms: u64 = 0
+    for i in 0..terms.len() {
+        let t = terms[i]
+        let body_hits = count_occurrences_ci(lower_body, t)
+        let name_hits = count_occurrences_ci(lower_name, t)
+        if body_hits > 0 || name_hits > 0 {
+            matched_terms += 1
+            let capped = if body_hits > 8 { 8u64 } else { body_hits }
+            score += capped.to_f64() * 1.5 + name_hits.to_f64() * 2.5
+        }
+    }
+    score += matched_terms.to_f64() * 4.0
+    // Slight preference for concise, focused passages
+    let len_penalty = (content.len().to_f64()) / 2000.0
+    if score > len_penalty { score - len_penalty } else { score }
+}
+
+priv fn cmp_hit_desc(a: SearchHit, b: SearchHit) -> Ordering {
+    if a.score > b.score {
+        Ordering.Less
+    } else if a.score < b.score {
+        Ordering.Greater
+    } else if a.chunk_id < b.chunk_id {
+        Ordering.Less
+    } else if a.chunk_id > b.chunk_id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn run_fts_ids(fts_expr: str, limit: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<IdRow>(
+        "SELECT rowid AS id FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT ?",
+        [sql.text(fts_expr), sql.int(limit)],
+    )?
+    let out: Vec<i64> = []
+    for i in 0..rows.len() {
+        out.push(rows[i].id)
+    }
+    out
+}
+
+priv fn hydrate_and_rank(ids: [i64], terms: [str], limit: u64) -> Vec<SearchHit> needs { sql.Db } fails { sql.Error } {
+    let hits: Vec<SearchHit> = []
+    for i in 0..ids.len() {
+        let detail = sql.query_opt<ChunkDetailRow>(
+            """
+            SELECT
+                c.id AS chunk_id,
+                c.doc_id AS doc_id,
+                d.name AS doc_name,
+                d.path AS doc_path,
+                c.page_num AS page_num,
+                c.chunk_idx AS chunk_idx,
+                c.content AS content
+            FROM chunks c
+            JOIN docs d ON d.id = c.doc_id
+            WHERE c.id = ?
+            """,
+            [sql.int(ids[i])],
+        )?
+        if detail is .Some(d) {
+            let sc = score_hit(d.content, d.doc_name, terms)
+            hits.push(SearchHit {
+                chunk_id: d.chunk_id,
+                doc_id: d.doc_id,
+                doc_name: d.doc_name,
+                doc_path: d.doc_path,
+                page_num: d.page_num,
+                chunk_idx: d.chunk_idx,
+                content: d.content,
+                score: sc,
+            })
+        }
+    }
+    hits.sort_by(cmp_hit_desc)
+    if hits.len() > limit {
+        hits.truncate(limit)
+    }
+    hits
+}
+
+/// Searches indexed chunks with FTS5. Tries strict multi-term match first, then merges per-term matches.
+pub fn search_chunks(question: str, top_k: u64) -> Vec<SearchHit> needs { sql.Db } fails { sql.Error } {
+    let terms = extract_query_terms(question)
+    if terms.is_empty() { return [] }
+    let lim_u64 = if top_k == 0 { 5u64 } else if top_k > 25 { 25u64 } else { top_k }
+    let scan_lim = (lim_u64 * 6).to_i64()
+
+    let strict_q = join_fts_space(terms.view_of())
+    let strict_ids = run_fts_ids(strict_q, scan_lim)?
+    if !strict_ids.is_empty() || terms.len() == 1 {
+        return hydrate_and_rank(strict_ids.view_of(), terms.view_of(), lim_u64)?
+    }
+
+    // Broad OR-style merge across individual terms
+    let seen: Set<i64> = Set.new()
+    let merged: Vec<i64> = []
+    for t_idx in 0..terms.len() {
+        let single_q = "${terms[t_idx]}*"
+        let ids = run_fts_ids(single_q, scan_lim)?
+        for h_idx in 0..ids.len() {
+            let cid = ids[h_idx]
+            if seen.insert(cid) {
+                merged.push(cid)
+            }
+        }
+    }
+    hydrate_and_rank(merged.view_of(), terms.view_of(), lim_u64)?
+}
+
+/// Returns opening chunks across indexed documents for broad overview questions like "de que se trata".
+pub fn sample_overview_chunks(limit: u64) -> Vec<SearchHit> needs { sql.Db } fails { sql.Error } {
+    let lim = if limit == 0 { 6i64 } else if limit > 25 { 25i64 } else { limit.to_i64() }
+    let rows = sql.query_as<ChunkDetailRow>(
+        """
+        SELECT
+            c.id AS chunk_id,
+            c.doc_id AS doc_id,
+            d.name AS doc_name,
+            d.path AS doc_path,
+            c.page_num AS page_num,
+            c.chunk_idx AS chunk_idx,
+            c.content AS content
+        FROM chunks c
+        JOIN docs d ON d.id = c.doc_id
+        WHERE c.chunk_idx <= 1
+        ORDER BY c.chunk_idx ASC, d.id ASC
+        LIMIT ?
+        """,
+        [sql.int(lim)],
+    )?
+    let out: Vec<SearchHit> = []
+    for i in 0..rows.len() {
+        let r = rows[i]
+        out.push(SearchHit {
+            chunk_id: r.chunk_id,
+            doc_id: r.doc_id,
+            doc_name: r.doc_name.clone(),
+            doc_path: r.doc_path.clone(),
+            page_num: r.page_num,
+            chunk_idx: r.chunk_idx,
+            content: r.content.clone(),
+            score: 1.0,
+        })
+    }
+    out
+}
