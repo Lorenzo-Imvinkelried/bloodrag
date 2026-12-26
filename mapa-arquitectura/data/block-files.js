@@ -72,7 +72,7 @@ window.MapaArq.BLOCK_FILES = {
       { title: '3. Streams y Form XObjects', file: 'pdf_extract.blood (extract_text_from_stream, extract_form_xobjects)', desc: 'Tokeniza BT/ET, Tf, Tj/TJ, Td/Tm y operadores Do para extraer texto en orden con saltos de línea.' }
     ],
     infra: [
-      { title: 'Dependencia nativa', file: 'package.blood (Dep { name: "pdf", source: .Blood })', desc: 'Cero librerías C externas ni Python; validado en vivo con 10 PDFs reales (268 páginas en 1.24 s).' }
+      { title: 'Dependencia nativa', file: 'package.blood (pkg/pdf)', desc: 'Cero librerías C externas ni Python; validado en vivo con 10 PDFs reales (268 páginas en 1.24 s).' }
     ]
   },
   'cliente-llm': {
